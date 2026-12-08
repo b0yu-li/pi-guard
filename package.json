@@ -1,0 +1,31 @@
+{
+  "name": "pi-guard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Runtime behavioral middleware for Pi: JSON-aware codemode truncation compactor, large bash output spiller, edit mismatch recovery hints, and pre-execution tool guards.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "guard",
+    "middleware",
+    "codemode",
+    "telemetry"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "files": [
+    "README.md",
+    "extensions"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
