@@ -13,12 +13,15 @@ export interface GuardEvent {
 		| "confirmed"
 		| "patched"
 		| "compacted"
+		| "compaction_reread"
+		| "compaction_spill_read"
 		| "spilled"
 		| "hinted"
 		| "challenged"
 		| "challenge_resolved"
 		| "challenge_unresolved";
 	detail?: string;
+	metrics?: Record<string, number | string | boolean>;
 }
 
 export interface GuardSummary {
@@ -48,6 +51,7 @@ export function appendGuardEvent(
 			...(typeof event.savedBytes === "number" ? { savedBytes: event.savedBytes } : {}),
 			outcome: event.outcome,
 			...(event.detail ? { detail: event.detail } : {}),
+			...(event.metrics && Object.keys(event.metrics).length > 0 ? { metrics: event.metrics } : {}),
 		};
 		fs.appendFileSync(filePath, `${JSON.stringify(entry)}\n`, "utf8");
 	} catch {

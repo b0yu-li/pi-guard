@@ -31,6 +31,29 @@ export interface TruncationRecord {
 	fullOutputPath: string | null;
 	readBack: boolean;
 	heaviestKeys: string[];
+	inputPaths?: string[];
+	seq?: number;
+	rereadReported?: boolean;
+	spillReadReported?: boolean;
+}
+
+export interface CompactionFollowUp {
+	kind: "reread" | "spill_read";
+	truncationId: string;
+	origTokens: number;
+	matchedPath: string;
+}
+
+export function extractInputPathsFromCodemode(code: string | undefined): string[] {
+	if (!code) return [];
+	const paths = new Set<string>();
+	for (const m of code.matchAll(/tools\.read\(\s*\{[^}]*path:\s*["'`]([^"'`]+)["'`]/g)) {
+		if (m[1]) paths.add(m[1]);
+	}
+	for (const m of code.matchAll(/["']([\w./-]+\.(?:ts|tsx|js|mjs|cjs|md|sql|json|yml|yaml))["']/g)) {
+		if (m[1] && !m[1].startsWith("http")) paths.add(m[1]);
+	}
+	return [...paths].slice(0, 16);
 }
 
 export interface RunEvidenceSnapshot {
@@ -238,7 +261,77 @@ export class RunEvidenceLedger {
 	}
 
 	recordTruncation(record: Omit<TruncationRecord, "readBack">): void {
-		this.truncations.push({ ...record, readBack: false });
+		this.truncations.push({
+			...record,
+			readBack: false,
+			seq: this.seq,
+			rereadReported: false,
+			spillReadReported: false,
+		});
+	}
+
+	/**
+	 * Detect whether a follow-up tool call right after a codemode compaction
+	 * either opened the spilled temp file (`spill_read`) or had to re-read one
+	 * of the exact same input file paths that was just compacted (`reread`).
+	 */
+	detectCompactionFollowUp(
+		toolName: string,
+		input: Record<string, unknown>,
+		cwd = process.cwd(),
+	): CompactionFollowUp | null {
+		if (this.truncations.length === 0) return null;
+		const candidatePaths: string[] = [];
+		let rawBlob = "";
+
+		if (toolName === "read" && typeof input.path === "string") {
+			candidatePaths.push(input.path, this.normalizePath(input.path, cwd));
+			rawBlob = input.path;
+		} else if (toolName === "codemode" && typeof input.code === "string") {
+			rawBlob = input.code;
+			for (const p of extractInputPathsFromCodemode(input.code)) {
+				candidatePaths.push(p, this.normalizePath(p, cwd));
+			}
+		} else if (toolName === "bash" && typeof input.command === "string") {
+			rawBlob = input.command;
+		} else {
+			return null;
+		}
+
+		// Inspect recent compactions within the last 4 tool operations
+		for (let i = this.truncations.length - 1; i >= 0; i--) {
+			const rec = this.truncations[i];
+			if (typeof rec.seq === "number" && this.seq - rec.seq > 4) break;
+
+			if (rec.fullOutputPath && rawBlob.includes(rec.fullOutputPath)) {
+				rec.readBack = true;
+				if (!rec.spillReadReported) {
+					rec.spillReadReported = true;
+					return {
+						kind: "spill_read",
+						truncationId: rec.id,
+						origTokens: rec.origTokens,
+						matchedPath: rec.fullOutputPath,
+					};
+				}
+			}
+
+			if (!rec.rereadReported && rec.inputPaths && rec.inputPaths.length > 0 && candidatePaths.length > 0) {
+				const recNorms = new Set(rec.inputPaths.flatMap((p) => [p, this.normalizePath(p, cwd)]));
+				for (const p of candidatePaths) {
+					if (recNorms.has(p)) {
+						rec.rereadReported = true;
+						return {
+							kind: "reread",
+							truncationId: rec.id,
+							origTokens: rec.origTokens,
+							matchedPath: p,
+						};
+					}
+				}
+			}
+		}
+		return null;
 	}
 
 	private recordFileModified(rawPath: string, cwd: string): void {

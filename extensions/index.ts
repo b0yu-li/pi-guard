@@ -22,11 +22,11 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { spillLargeBashOutput } from "./bash-spiller.ts";
 import { evaluateTierAChallenger, formatChallengePrompt, type ChallengeFinding } from "./challenger.ts";
-import { compactCodemodeResult } from "./codemode-compactor.ts";
+import { compactCodemodeResult, rebuildCompactedContentBlocks } from "./codemode-compactor.ts";
 import { loadGuardConfig, type GuardConfig } from "./config.ts";
 import { buildEditRecoveryHint, type EditRecoveryInput } from "./edit-recovery.ts";
 import { appendGuardEvent, readRecentGuardEvents, summarizeGuardEvents } from "./events.ts";
-import { RunEvidenceLedger } from "./ledger.ts";
+import { extractInputPathsFromCodemode, RunEvidenceLedger } from "./ledger.ts";
 import { loadWorkspacePlugin, type GuardWorkspacePlugin } from "./plugin-loader.ts";
 import { evaluateToolCallGuard } from "./tool-guards.ts";
 
@@ -148,6 +148,24 @@ export default function piGuard(pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
 		if (!config.enabled) return;
 		const input = (event.input ?? {}) as Record<string, unknown>;
+		const followUp = ledger.detectCompactionFollowUp(event.toolName, input, ctx.cwd);
+		if (followUp && config.logEvents) {
+			appendGuardEvent(
+				{
+					sessionId: getSessionId(ctx),
+					hook: "tool_call",
+					rule: "codemode_compaction_followup",
+					toolName: event.toolName,
+					outcome: followUp.kind === "spill_read" ? "compaction_spill_read" : "compaction_reread",
+					detail: `${followUp.kind}: ${followUp.matchedPath}`,
+					metrics: {
+						origTok: followUp.origTokens,
+						truncationId: followUp.truncationId,
+					},
+				},
+				ctx.cwd,
+			);
+		}
 		ledger.recordToolCall(event.toolName, input, ctx.cwd);
 
 		const decision = evaluateToolCallGuard(event.toolName, input, config);
@@ -248,10 +266,18 @@ export default function piGuard(pi: ExtensionAPI) {
 		ledger.recordToolResult(event.toolName, input, text, Boolean(event.isError), ctx.cwd);
 		if (!text) return;
 
-		// 1. JSON-aware codemode structural compactor
+		// 1. JSON-aware codemode structural compactor (water-filling proportional budgeting)
 		if (event.toolName === "codemode") {
+			const codeStr = typeof input.code === "string" ? input.code : undefined;
+			const detailsObj = event.details && typeof event.details === "object"
+				? (event.details as Record<string, unknown>)
+				: null;
+			const explicitFullOutputPath =
+				detailsObj && typeof detailsObj.fullOutputPath === "string" ? detailsObj.fullOutputPath : undefined;
+
 			const compacted = compactCodemodeResult(text, config, {
-				code: typeof input.code === "string" ? input.code : undefined,
+				code: codeStr,
+				explicitFullOutputPath,
 			});
 			if (compacted) {
 				ledger.recordTruncation({
@@ -260,6 +286,7 @@ export default function piGuard(pi: ExtensionAPI) {
 					severe: compacted.severe,
 					fullOutputPath: compacted.fullOutputPath,
 					heaviestKeys: compacted.heaviestKeys.map((k) => k.key),
+					inputPaths: extractInputPathsFromCodemode(codeStr),
 				});
 				sessionInterventions++;
 				sessionSavedBytes += compacted.savedBytes;
@@ -272,14 +299,24 @@ export default function piGuard(pi: ExtensionAPI) {
 							toolName: "codemode",
 							savedBytes: compacted.savedBytes,
 							outcome: "compacted",
-							detail: `origTok=${compacted.originalTokens} severe=${compacted.severe}`,
+							detail: `origTok=${compacted.originalTokens} compTok=${compacted.compactedTokens} budgetUtil=${compacted.budgetUtilPct}% intact=${compacted.keysIntact}/${compacted.keysTotal} severe=${compacted.severe}`,
+							metrics: {
+								origTok: compacted.originalTokens,
+								compTok: compacted.compactedTokens,
+								targetTok: compacted.targetTokens,
+								budgetUtilPct: compacted.budgetUtilPct,
+								keysTotal: compacted.keysTotal,
+								keysIntact: compacted.keysIntact,
+								keysTrimmed: compacted.keysTrimmed,
+								severe: compacted.severe,
+							},
 						},
 						ctx.cwd,
 					);
 				}
 				updateStatus(ctx);
 				return {
-					content: [{ type: "text", text: compacted.text }],
+					content: rebuildCompactedContentBlocks(event.content, compacted.text) as any,
 					...(typeof compacted.isError === "boolean" ? { isError: compacted.isError } : {}),
 				};
 			}
