@@ -231,6 +231,36 @@ describe("pi-guard: tool_call pre-execution guards & telemetry ledger", () => {
 		assert.ok(String(input.command).includes("--max-columns 200 --max-columns-preview"));
 	});
 
+	it("requires interactive confirmation on gh pr merge and direct pushes to main/master without false positives on feature branches", () => {
+		const prMerge = evaluateToolCallGuard("bash", { command: "gh pr merge 1839 --squash --delete-branch" }, DEFAULT_GUARD_CONFIG);
+		assert.equal(prMerge.action, "confirm");
+		assert.equal(prMerge.rule, "main_merge_confirm_gate");
+		assert.ok(prMerge.title?.includes("PR Merge"));
+
+		const mainPush = evaluateToolCallGuard("bash", { command: "git push origin main" }, DEFAULT_GUARD_CONFIG);
+		assert.equal(mainPush.action, "confirm");
+		assert.equal(mainPush.rule, "main_merge_confirm_gate");
+
+		const refspecPush = evaluateToolCallGuard("bash", { command: "git -C repo push origin HEAD:main" }, DEFAULT_GUARD_CONFIG);
+		assert.equal(refspecPush.action, "confirm");
+		assert.equal(refspecPush.rule, "main_merge_confirm_gate");
+
+		// Clean feature-branch pushes and dry-runs pass without friction
+		const featurePush = evaluateToolCallGuard("bash", { command: "git push -u origin feat-ux-polish" }, DEFAULT_GUARD_CONFIG);
+		assert.equal(featurePush.action, "allow");
+
+		const dryRunPush = evaluateToolCallGuard("bash", { command: "git push --dry-run origin main" }, DEFAULT_GUARD_CONFIG);
+		assert.equal(dryRunPush.action, "allow");
+
+		// Respects explicit config opt-out
+		const optOut = evaluateToolCallGuard(
+			"bash",
+			{ command: "gh pr merge 1839 --squash" },
+			{ ...DEFAULT_GUARD_CONFIG, requireConfirmOnMainMerge: false },
+		);
+		assert.equal(optOut.action, "allow");
+	});
+
 	it("appends and summarizes .pi/pi-guard/events.jsonl and loads defaults safely", () => {
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-ev-"));
 		try {

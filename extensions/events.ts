@@ -10,6 +10,7 @@ export interface GuardEvent {
 	savedBytes?: number;
 	outcome:
 		| "blocked"
+		| "confirmed"
 		| "patched"
 		| "compacted"
 		| "spilled"

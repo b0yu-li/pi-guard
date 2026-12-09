@@ -94,7 +94,58 @@ export default function piGuard(pi: ExtensionAPI) {
 		lastAssistantReply = "";
 	});
 
-	pi.on("tool_call", (event, ctx) => {
+	async function resolveConfirmDecision(
+		decision: { rule?: string; title?: string; message?: string; reason?: string },
+		toolName: string,
+		ctx: ExtensionContext,
+	): Promise<{ block: true; reason: string } | null> {
+		const rule = decision.rule ?? "confirm_gate";
+		const blockReason = decision.reason ?? "Blocked by pi-guard confirmation gate.";
+		const canConfirm = Boolean(ctx.hasUI && typeof ctx.ui?.confirm === "function");
+		if (canConfirm) {
+			const approved = await ctx.ui.confirm(
+				decision.title ?? "Confirm guarded action?",
+				decision.message ?? blockReason,
+			);
+			if (approved) {
+				sessionInterventions++;
+				if (config.logEvents) {
+					appendGuardEvent(
+						{
+							sessionId: getSessionId(ctx),
+							hook: "tool_call",
+							rule,
+							toolName,
+							outcome: "confirmed",
+							detail: decision.title ?? "User approved guarded action",
+						},
+						ctx.cwd,
+					);
+				}
+				updateStatus(ctx);
+				return null;
+			}
+		}
+
+		sessionInterventions++;
+		if (config.logEvents) {
+			appendGuardEvent(
+				{
+					sessionId: getSessionId(ctx),
+					hook: "tool_call",
+					rule,
+					toolName,
+					outcome: "blocked",
+					detail: canConfirm ? "User declined confirmation" : "No interactive UI available (fail-closed)",
+				},
+				ctx.cwd,
+			);
+		}
+		updateStatus(ctx);
+		return { block: true, reason: blockReason };
+	}
+
+	pi.on("tool_call", async (event, ctx) => {
 		if (!config.enabled) return;
 		const input = (event.input ?? {}) as Record<string, unknown>;
 		ledger.recordToolCall(event.toolName, input, ctx.cwd);
@@ -117,6 +168,11 @@ export default function piGuard(pi: ExtensionAPI) {
 			}
 			updateStatus(ctx);
 			return { block: true, reason: decision.reason };
+		}
+
+		if (decision.action === "confirm") {
+			const blocked = await resolveConfirmDecision(decision, event.toolName, ctx);
+			if (blocked) return blocked;
 		}
 
 		if (decision.action === "patch") {
@@ -157,6 +213,10 @@ export default function piGuard(pi: ExtensionAPI) {
 					}
 					updateStatus(ctx);
 					return { block: true, reason: wsDecision.reason };
+				}
+				if (wsDecision?.action === "confirm") {
+					const blocked = await resolveConfirmDecision(wsDecision, event.toolName, ctx);
+					if (blocked) return blocked;
 				}
 				if (wsDecision?.action === "patch") {
 					sessionInterventions++;

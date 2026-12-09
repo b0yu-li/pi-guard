@@ -2,8 +2,10 @@ import { parseCodemodeCapFromCode } from "./codemode-compactor.ts";
 import type { GuardConfig } from "./config.ts";
 
 export interface ToolCallGuardDecision {
-	action: "allow" | "block" | "patch";
+	action: "allow" | "block" | "patch" | "confirm";
 	rule?: string;
+	title?: string;
+	message?: string;
 	reason?: string;
 	detail?: string;
 }
@@ -58,6 +60,25 @@ export function evaluateToolCallGuard(
 				rule: "rg_minified_column_guard",
 				detail: "Injected --max-columns 200 --max-columns-preview on rg over dist/node_modules",
 			};
+		}
+		// 4. Require explicit interactive human confirmation before merging PRs or pushing directly to main/master
+		if (config.requireConfirmOnMainMerge) {
+			const isPrMerge = /\bgh\s+pr\s+merge\b/.test(cmd);
+			const isMainPush =
+				/\bgit\b[^\n]*\bpush\b/.test(cmd) &&
+				!/(?:\s|^)(?:--dry-run|-n)(?:\s|$)/.test(cmd) &&
+				/(?:\s|:)(?:main|master)(?:\s|$|&&|;|\|)/.test(cmd);
+			if (isPrMerge || isMainPush) {
+				const snippet = cmd.trim().replace(/\s+/g, " ").slice(0, 260);
+				return {
+					action: "confirm",
+					rule: "main_merge_confirm_gate",
+					title: isPrMerge ? "Approve PR Merge to main?" : "Approve Direct Push to main?",
+					message: `Command:\n${snippet}\n\nConfirm visual/dogfood verification is complete and you want to update main.`,
+					reason:
+						"Blocked by pi-guard: merging PRs or pushing directly to main/master requires explicit human confirmation (confirm visually before updating main).",
+				};
+			}
 		}
 	}
 
