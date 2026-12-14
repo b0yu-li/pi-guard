@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { spillLargeBashOutput } from "../extensions/bash-spiller.ts";
 import {
+	classifyCodemodeError,
 	compactCodemodeResult,
 	measureTopLevelWeights,
 	parseCodemodeCapFromCode,
@@ -14,7 +15,12 @@ import {
 import { DEFAULT_GUARD_CONFIG, loadGuardConfig } from "../extensions/config.ts";
 import { buildEditRecoveryHint } from "../extensions/edit-recovery.ts";
 import { appendGuardEvent, readRecentGuardEvents, summarizeGuardEvents } from "../extensions/events.ts";
-import { extractInputPathsFromCodemode, RunEvidenceLedger } from "../extensions/ledger.ts";
+import piGuard, { isNestedToolCall } from "../extensions/index.ts";
+import {
+	extractInputPathsFromCodemode,
+	extractReadRangesFromCodemode,
+	RunEvidenceLedger,
+} from "../extensions/ledger.ts";
 import { evaluateToolCallGuard } from "../extensions/tool-guards.ts";
 
 describe("pi-guard: codemode JSON-aware structural compactor", () => {
@@ -300,6 +306,121 @@ describe("pi-guard: codemode JSON-aware structural compactor", () => {
 		assert.ok(String(rebuilt[1].text).includes("/tmp/pi-img-1.png"));
 		assert.equal(rebuilt[2].type, "image");
 		assert.equal(rebuilt[2].mimeType, "image/png");
+	});
+
+	it("enforces hard ceiling on 120KB deeply nested objects (32k->4.1k regression)", () => {
+		const tmpFile = path.join(os.tmpdir(), `pi-guard-cm-deep-${process.pid}-${Date.now()}.txt`);
+		const deepJobs: Record<string, unknown> = {};
+		for (let i = 0; i < 30; i++) {
+			const sub: Record<string, unknown> = {};
+			for (let j = 0; j < 20; j++) {
+				sub[`field_${j}`] = `value_${i}_${j}_${"z".repeat(180)}`;
+			}
+			deepJobs[`job_${i}`] = sub;
+		}
+		fs.writeFileSync(tmpFile, JSON.stringify({ jobsParsed: deepJobs, status: "ok" }), "utf8");
+		try {
+			const trunc = `Script completed\nOutput:\n\nWarning: truncated output (original token count: 32751)\n[Full output: ${tmpFile} (read with offset/limit)]`;
+			const res = compactCodemodeResult(trunc, DEFAULT_GUARD_CONFIG);
+			assert.ok(res);
+			assert.ok(
+				res.compactedTokens <= res.targetTokens + 50,
+				`expected compactedTokens (${res.compactedTokens}) <= targetTokens (${res.targetTokens}) + 50`,
+			);
+			const jsonLine = res.text.trim().split("\n").at(-1) ?? "";
+			const parsed = JSON.parse(jsonLine);
+			assert.equal(parsed.status, "ok");
+			assert.equal(parsed.jobsParsed.__compacted, "object");
+		} finally {
+			fs.unlinkSync(tmpFile);
+		}
+	});
+
+	it("ignores non-overlapping sequential read(offset) paging while still catching true overlapping re-reads", () => {
+		const ledger = new RunEvidenceLedger("inspect prepaid-video.ts");
+		const code = 'const a = await tools.read({ path: "src/billing.ts", offset: 1, limit: 120 }); return { a };';
+		ledger.recordToolCall("codemode", { code }, "/repo");
+		ledger.recordTruncation({
+			id: "cm_1",
+			origTokens: 2400,
+			severe: false,
+			fullOutputPath: "/tmp/pi-cm-1.txt",
+			heaviestKeys: ["a"],
+			inputPaths: extractInputPathsFromCodemode(code),
+			inputReadRanges: extractReadRangesFromCodemode(code),
+		});
+
+		// Non-overlapping next page (lines 121..240) -> NOT a compaction re-read!
+		assert.equal(
+			ledger.detectCompactionFollowUp("read", { path: "src/billing.ts", offset: 121, limit: 120 }, "/repo"),
+			null,
+		);
+		// Overlapping range (lines 40..80) -> TRUE re-read!
+		const overlap = ledger.detectCompactionFollowUp("read", { path: "src/billing.ts", offset: 40, limit: 40 }, "/repo");
+		assert.ok(overlap);
+		assert.equal(overlap.kind, "reread");
+	});
+
+	it("never spills nested tools.bash() calls inside codemode (preserves structuredContent) and classifies spill corruption", () => {
+		assert.equal(isNestedToolCall({ parentToolCallId: "cm_call_1" }), true);
+		assert.equal(isNestedToolCall({ toolCallId: "call_1" }), false);
+
+		// Wire real piGuard extension handlers on a minimal mock ExtensionAPI
+		const handlers = new Map<string, Function>();
+		const mockPi = {
+			on: (name: string, fn: Function) => handlers.set(name, fn),
+			registerCommand: () => {},
+		};
+		piGuard(mockPi as any);
+		const onToolResult = handlers.get("tool_result")!;
+		const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-nest-"));
+		const mockCtx = { cwd: tmpCwd, sessionManager: { getSessionId: () => "s-nest" }, ui: { setStatus: () => {} } };
+		const bigBashJson = JSON.stringify(Array.from({ length: 200 }, (_, i) => ({ id: i, v: "x".repeat(60) })));
+
+		try {
+			// Nested bash inside codemode (carries parentToolCallId) -> MUST pass through untouched!
+			const nestedRes = onToolResult(
+				{
+					toolName: "bash",
+					toolCallId: "cm_1/1",
+					parentToolCallId: "cm_1",
+					input: { command: "dbq --json 'SELECT *'" },
+					content: [{ type: "text", text: bigBashJson }],
+					structuredContent: { output: bigBashJson, exit_code: 0 },
+					isError: false,
+				},
+				mockCtx,
+			);
+			assert.equal(nestedRes, undefined);
+
+			// Top-level bash (no parentToolCallId) -> MUST spill >8KB as usual!
+			const topRes = onToolResult(
+				{
+					toolName: "bash",
+					toolCallId: "bash_top_1",
+					input: { command: "cat huge.log" },
+					content: [{ type: "text", text: bigBashJson }],
+					isError: false,
+				},
+				mockCtx,
+			);
+			assert.ok(topRes && topRes.content[0].text.includes("BASH OUTPUT SPILLED"));
+
+			// Error classifier catches both ⚠️ JSON corruption and dropped structuredContent
+			assert.equal(
+				classifyCodemodeError("Script error:\nSyntaxError: Unexpected token '\\u26a0' in JSON").spillCorruption,
+				true,
+			);
+			assert.equal(
+				classifyCodemodeError(
+					"Script error:\nTypeError: cannot read property 'slice' of undefined\nTool calls made before the failure: bash (ok)",
+				).spillCorruption,
+				true,
+			);
+			assert.equal(classifyCodemodeError("Script error:\nReferenceError: foo is not defined").spillCorruption, false);
+		} finally {
+			fs.rmSync(tmpCwd, { recursive: true, force: true });
+		}
 	});
 });
 

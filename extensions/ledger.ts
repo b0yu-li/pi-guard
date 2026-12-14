@@ -24,6 +24,12 @@ export interface UnresolvedErrorRecord {
 	seq: number;
 }
 
+export interface ReadRange {
+	path: string;
+	offset?: number;
+	limit?: number;
+}
+
 export interface TruncationRecord {
 	id: string;
 	origTokens: number;
@@ -32,6 +38,7 @@ export interface TruncationRecord {
 	readBack: boolean;
 	heaviestKeys: string[];
 	inputPaths?: string[];
+	inputReadRanges?: ReadRange[];
 	seq?: number;
 	rereadReported?: boolean;
 	spillReadReported?: boolean;
@@ -42,6 +49,33 @@ export interface CompactionFollowUp {
 	truncationId: string;
 	origTokens: number;
 	matchedPath: string;
+}
+
+export function extractReadRangesFromCodemode(code: string | undefined): ReadRange[] {
+	if (!code) return [];
+	const ranges: ReadRange[] = [];
+	for (const m of code.matchAll(/tools\.read\(\s*\{([^}]*)\}/g)) {
+		const body = m[1] ?? "";
+		const pathM = body.match(/path:\s*["'`]([^"'`]+)["'`]/);
+		if (!pathM?.[1]) continue;
+		const offsetM = body.match(/offset:\s*(\d+)/);
+		const limitM = body.match(/limit:\s*(\d+)/);
+		ranges.push({
+			path: pathM[1],
+			...(offsetM ? { offset: Number(offsetM[1]) } : {}),
+			...(limitM ? { limit: Number(limitM[1]) } : {}),
+		});
+	}
+	return ranges.slice(0, 16);
+}
+
+function readRangesOverlap(prev: ReadRange, next: ReadRange): boolean {
+	// If either side has no explicit offset+limit, conservatively treat as overlapping
+	if (typeof prev.offset !== "number" || typeof prev.limit !== "number") return true;
+	if (typeof next.offset !== "number" || typeof next.limit !== "number") return true;
+	const prevEnd = prev.offset + prev.limit - 1;
+	const nextEnd = next.offset + next.limit - 1;
+	return prev.offset <= nextEnd && next.offset <= prevEnd;
 }
 
 export function extractInputPathsFromCodemode(code: string | undefined): string[] {
@@ -78,10 +112,18 @@ export function classifyFileKind(filePath: string): FileKind {
 }
 
 export function classifyCommandKind(cmd: string): CommandKind {
-	if (/\b(?:vitest|jest|pytest|cargo\s+test|go\s+test|node\s+--test|pnpm\s+(?:-\S+\s+)*test|npm\s+(?:--\S+\s+\S+\s+)*test|eval\.mjs|\.test\.mjs)\b/i.test(cmd)) {
+	if (
+		/\b(?:vitest|jest|pytest|cargo\s+test|go\s+test|node\s+(?:[^\n]*\s)?--test|pnpm\s+(?:-\S+\s+)*test|npm\s+(?:--\S+\s+\S+\s+)*test|maestro(?:-run\.sh|\s+[^\n]*\btest\b)|doctor\.mjs|eval\.mjs|\.test\.[cm]?[jt]s)\b/i.test(
+			cmd,
+		)
+	) {
 		return "test";
 	}
-	if (/\b(?:tsc|vite\s+build|next\s+build|pnpm\s+(?:-\S+\s+)*build|npm\s+run\s+build)\b/i.test(cmd)) {
+	if (
+		/\b(?:tsc|typecheck|expo\s+lint|pnpm\s+(?:-\S+\s+)*(?:build|lint|typecheck)|npm\s+run\s+(?:build|lint|typecheck)|vite\s+build|next\s+build)\b/i.test(
+			cmd,
+		)
+	) {
 		return "build";
 	}
 	if (/\bgh\s+workflow\s+run\b[^\n]*deploy|\bdeploy\.yml\b/i.test(cmd)) {
@@ -281,14 +323,23 @@ export class RunEvidenceLedger {
 		cwd = process.cwd(),
 	): CompactionFollowUp | null {
 		if (this.truncations.length === 0) return null;
+		const candidateReads: ReadRange[] = [];
 		const candidatePaths: string[] = [];
 		let rawBlob = "";
 
 		if (toolName === "read" && typeof input.path === "string") {
-			candidatePaths.push(input.path, this.normalizePath(input.path, cwd));
+			const offset = typeof input.offset === "number" ? input.offset : undefined;
+			const limit = typeof input.limit === "number" ? input.limit : undefined;
+			const norm = this.normalizePath(input.path, cwd);
+			candidateReads.push({ path: input.path, offset, limit }, { path: norm, offset, limit });
+			candidatePaths.push(input.path, norm);
 			rawBlob = input.path;
 		} else if (toolName === "codemode" && typeof input.code === "string") {
 			rawBlob = input.code;
+			for (const rr of extractReadRangesFromCodemode(input.code)) {
+				const norm = this.normalizePath(rr.path, cwd);
+				candidateReads.push(rr, { ...rr, path: norm });
+			}
 			for (const p of extractInputPathsFromCodemode(input.code)) {
 				candidatePaths.push(p, this.normalizePath(p, cwd));
 			}
@@ -318,16 +369,37 @@ export class RunEvidenceLedger {
 
 			if (!rec.rereadReported && rec.inputPaths && rec.inputPaths.length > 0 && candidatePaths.length > 0) {
 				const recNorms = new Set(rec.inputPaths.flatMap((p) => [p, this.normalizePath(p, cwd)]));
-				for (const p of candidatePaths) {
-					if (recNorms.has(p)) {
-						rec.rereadReported = true;
-						return {
-							kind: "reread",
-							truncationId: rec.id,
-							origTokens: rec.origTokens,
-							matchedPath: p,
-						};
+				const prevRangesByPath = new Map<string, ReadRange[]>();
+				for (const rr of rec.inputReadRanges ?? []) {
+					for (const key of [rr.path, this.normalizePath(rr.path, cwd)]) {
+						const arr = prevRangesByPath.get(key) ?? [];
+						arr.push(rr);
+						prevRangesByPath.set(key, arr);
 					}
+				}
+				const nextRangesByPath = new Map<string, ReadRange[]>();
+				for (const rr of candidateReads) {
+					const arr = nextRangesByPath.get(rr.path) ?? [];
+					arr.push(rr);
+					nextRangesByPath.set(rr.path, arr);
+				}
+
+				for (const p of candidatePaths) {
+					if (!recNorms.has(p)) continue;
+					// Ignore normal sequential paging (e.g. offset 1..120 -> offset 121..240)
+					const prevRanges = prevRangesByPath.get(p);
+					const nextRanges = nextRangesByPath.get(p);
+					if (prevRanges && prevRanges.length > 0 && nextRanges && nextRanges.length > 0) {
+						const anyOverlap = nextRanges.some((nr) => prevRanges.some((pr) => readRangesOverlap(pr, nr)));
+						if (!anyOverlap) continue;
+					}
+					rec.rereadReported = true;
+					return {
+						kind: "reread",
+						truncationId: rec.id,
+						origTokens: rec.origTokens,
+						matchedPath: p,
+					};
 				}
 			}
 		}

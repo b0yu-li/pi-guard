@@ -15,6 +15,7 @@ export interface GuardEvent {
 		| "compacted"
 		| "compaction_reread"
 		| "compaction_spill_read"
+		| "codemode_error"
 		| "spilled"
 		| "hinted"
 		| "challenged"

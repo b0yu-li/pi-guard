@@ -370,7 +370,58 @@ function compactOversizedEntry(
 		arrayMax = Math.max(2, Math.floor(arrayMax * 0.7));
 	}
 	if (trimmedFields.length < 12 && !trimmedFields.includes(key)) trimmedFields.push(key);
+	// Hard-ceiling fallback: if a deeply nested 100KB+ object/array still exceeds budgetChars
+	// after 6 structural passes, collapse it to a strictly bounded structural preview so
+	// compactedTokens NEVER escapes targetMaxChars.
+	const finalSerialized = JSON.stringify(candidate);
+	if (finalSerialized.length > budgetChars) {
+		const previewBudget = Math.max(80, Math.floor(budgetChars * 0.85) - 96);
+		if (Array.isArray(value)) {
+			return {
+				__compacted: "array",
+				totalItems: value.length,
+				preview: compactStringHeadTail(finalSerialized, previewBudget),
+			};
+		}
+		if (value && typeof value === "object") {
+			const keys = Object.keys(value as Record<string, unknown>);
+			return {
+				__compacted: "object",
+				totalKeys: keys.length,
+				sampleKeys: keys.slice(0, 8),
+				preview: compactStringHeadTail(finalSerialized, previewBudget),
+			};
+		}
+		return compactStringHeadTail(finalSerialized, Math.max(60, budgetChars - 16));
+	}
 	return candidate;
+}
+
+/**
+ * Classifies a failed codemode script output for pi-guard / pi-doctor telemetry,
+ * specifically flagging middleware structuredContent corruption (`⚠️` / `\u26a0` or
+ * `r.output` becoming `undefined` when a tool_result hook drops `structuredContent`).
+ */
+export function classifyCodemodeError(text: string): { kind: string; spillCorruption: boolean } {
+	const hasSpillGlyph = /Unexpected token\s*['"]?(?:\\u26a0|⚠)/i.test(text);
+	const hasUndefinedOutputProp =
+		/TypeError:\s*cannot read propert(?:y|ies)\s*['"](?:slice|replace|trim|split|match)['"]\s*of undefined/i.test(text) &&
+		/bash\s*\(ok\)/i.test(text);
+	const spillCorruption = hasSpillGlyph || hasUndefinedOutputProp;
+
+	let kind = "other_error";
+	if (hasSpillGlyph) kind = "spill_json_corruption";
+	else if (hasUndefinedOutputProp) kind = "structured_content_dropped";
+	else if (/JSON\.parse|Unexpected (?:token|end of JSON)|not valid JSON/i.test(text)) kind = "json_parse_error";
+	else if (/SyntaxError/i.test(text)) kind = "js_syntax_error";
+	else if (/ReferenceError/i.test(text)) kind = "js_reference_error";
+	else if (/TypeError/i.test(text)) kind = "js_type_error";
+	else if (/Script timed out|timeout/i.test(text)) kind = "timeout";
+	else if (/worker|out of memory|never settle|sandbox failed/i.test(text)) kind = "sandbox_or_worker";
+	else if (/options line/i.test(text)) kind = "options_line_error";
+	else if (/Tool calls made before the failure|ENOENT|not found|beyond end of file/i.test(text)) kind = "nested_tool_error";
+
+	return { kind, spillCorruption };
 }
 
 function compactNonJsonText(

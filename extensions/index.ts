@@ -22,11 +22,11 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { spillLargeBashOutput } from "./bash-spiller.ts";
 import { evaluateTierAChallenger, formatChallengePrompt, type ChallengeFinding } from "./challenger.ts";
-import { compactCodemodeResult, rebuildCompactedContentBlocks } from "./codemode-compactor.ts";
+import { classifyCodemodeError, compactCodemodeResult, rebuildCompactedContentBlocks } from "./codemode-compactor.ts";
 import { loadGuardConfig, type GuardConfig } from "./config.ts";
 import { buildEditRecoveryHint, type EditRecoveryInput } from "./edit-recovery.ts";
 import { appendGuardEvent, readRecentGuardEvents, summarizeGuardEvents } from "./events.ts";
-import { extractInputPathsFromCodemode, RunEvidenceLedger } from "./ledger.ts";
+import { extractInputPathsFromCodemode, extractReadRangesFromCodemode, RunEvidenceLedger } from "./ledger.ts";
 import { loadWorkspacePlugin, type GuardWorkspacePlugin } from "./plugin-loader.ts";
 import { evaluateToolCallGuard } from "./tool-guards.ts";
 
@@ -45,6 +45,20 @@ function extractTextContent(content: unknown): string {
 
 function formatKb(bytes: number): string {
 	return bytes >= 1024 ? `${(bytes / 1024).toFixed(1)}KB` : `${bytes}B`;
+}
+
+/**
+ * Nested tool calls invoked from inside `codemode` (`ctx.executeTool`) carry `parentToolCallId`
+ * and do NOT appear in the LLM transcript. Output-spilling hooks must skip them so `codemode`
+ * scripts retain full raw `structuredContent` (e.g. `bash` `{ output, exit_code }` up to 1 MiB).
+ */
+export function isNestedToolCall(event: unknown): boolean {
+	return Boolean(
+		event &&
+			typeof event === "object" &&
+			typeof (event as { parentToolCallId?: unknown }).parentToolCallId === "string" &&
+			(event as { parentToolCallId: string }).parentToolCallId.length > 0,
+	);
 }
 
 export default function piGuard(pi: ExtensionAPI) {
@@ -148,23 +162,25 @@ export default function piGuard(pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
 		if (!config.enabled) return;
 		const input = (event.input ?? {}) as Record<string, unknown>;
-		const followUp = ledger.detectCompactionFollowUp(event.toolName, input, ctx.cwd);
-		if (followUp && config.logEvents) {
-			appendGuardEvent(
-				{
-					sessionId: getSessionId(ctx),
-					hook: "tool_call",
-					rule: "codemode_compaction_followup",
-					toolName: event.toolName,
-					outcome: followUp.kind === "spill_read" ? "compaction_spill_read" : "compaction_reread",
-					detail: `${followUp.kind}: ${followUp.matchedPath}`,
-					metrics: {
-						origTok: followUp.origTokens,
-						truncationId: followUp.truncationId,
+		if (!isNestedToolCall(event)) {
+			const followUp = ledger.detectCompactionFollowUp(event.toolName, input, ctx.cwd);
+			if (followUp && config.logEvents) {
+				appendGuardEvent(
+					{
+						sessionId: getSessionId(ctx),
+						hook: "tool_call",
+						rule: "codemode_compaction_followup",
+						toolName: event.toolName,
+						outcome: followUp.kind === "spill_read" ? "compaction_spill_read" : "compaction_reread",
+						detail: `${followUp.kind}: ${followUp.matchedPath}`,
+						metrics: {
+							origTok: followUp.origTokens,
+							truncationId: followUp.truncationId,
+						},
 					},
-				},
-				ctx.cwd,
-			);
+					ctx.cwd,
+				);
+			}
 		}
 		ledger.recordToolCall(event.toolName, input, ctx.cwd);
 
@@ -268,6 +284,29 @@ export default function piGuard(pi: ExtensionAPI) {
 
 		// 1. JSON-aware codemode structural compactor (water-filling proportional budgeting)
 		if (event.toolName === "codemode") {
+			// Record lightweight error telemetry so pi-doctor S7 detects middleware corruption or error spikes
+			if (
+				config.logEvents &&
+				(event.isError || text.startsWith("Script failed") || text.includes("Script error:"))
+			) {
+				const errInfo = classifyCodemodeError(text);
+				appendGuardEvent(
+					{
+						sessionId: getSessionId(ctx),
+						hook: "tool_result",
+						rule: "codemode_runtime_error",
+						toolName: "codemode",
+						outcome: "codemode_error",
+						detail: `${errInfo.kind}${errInfo.spillCorruption ? " (structuredContent corrupted)" : ""}`,
+						metrics: {
+							kind: errInfo.kind,
+							spillCorruption: errInfo.spillCorruption,
+						},
+					},
+					ctx.cwd,
+				);
+			}
+
 			const codeStr = typeof input.code === "string" ? input.code : undefined;
 			const detailsObj = event.details && typeof event.details === "object"
 				? (event.details as Record<string, unknown>)
@@ -287,6 +326,7 @@ export default function piGuard(pi: ExtensionAPI) {
 					fullOutputPath: compacted.fullOutputPath,
 					heaviestKeys: compacted.heaviestKeys.map((k) => k.key),
 					inputPaths: extractInputPathsFromCodemode(codeStr),
+					inputReadRanges: extractReadRangesFromCodemode(codeStr),
 				});
 				sessionInterventions++;
 				sessionSavedBytes += compacted.savedBytes;
@@ -322,8 +362,10 @@ export default function piGuard(pi: ExtensionAPI) {
 			}
 		}
 
-		// 2. Large >8KB bash output spiller
-		if (event.toolName === "bash") {
+		// 2. Large >8KB bash output spiller (top-level model calls ONLY — NEVER spill nested
+		// `tools.bash()` calls inside `codemode`, which carry `parentToolCallId`, stay out of
+		// the LLM transcript, and require intact `structuredContent` `{ output, exit_code }`.)
+		if (event.toolName === "bash" && !isNestedToolCall(event)) {
 			const spilled = spillLargeBashOutput(text, config, { toolCallId: event.toolCallId });
 			if (spilled) {
 				sessionInterventions++;
