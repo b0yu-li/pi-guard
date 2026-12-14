@@ -1,4 +1,3 @@
-import { parseCodemodeCapFromCode } from "./codemode-compactor.ts";
 import type { GuardConfig } from "./config.ts";
 
 export interface ToolCallGuardDecision {
@@ -16,19 +15,6 @@ export function evaluateToolCallGuard(
 	config: GuardConfig,
 ): ToolCallGuardDecision {
 	if (!config.enabled) return { action: "allow" };
-
-	// 1. Block codemode max_output_tokens inflation (> maxCodemodeTokens)
-	if (toolName === "codemode" && typeof input.code === "string") {
-		const cap = parseCodemodeCapFromCode(input.code);
-		if (cap !== null && cap > config.maxCodemodeTokens) {
-			return {
-				action: "block",
-				rule: "codemode_cap_ceiling",
-				reason: `Blocked by pi-guard: max_output_tokens (${cap}) exceeds ${config.maxCodemodeTokens}. Project/slice the result inside JS instead of inflating the output ceiling.`,
-			};
-		}
-		return { action: "allow" };
-	}
 
 	if (toolName === "bash" && typeof input.command === "string") {
 		const cmd = input.command;

@@ -4,13 +4,6 @@ import path from "node:path";
 
 export interface GuardConfig {
 	enabled: boolean;
-	maxCodemodeTokens: number;
-	codemodeLeafMaxChars: number;
-	codemodeArrayMaxItems: number;
-	codemodeTargetMaxChars: number;
-	severeOvershootMultiplier: number;
-	severeOvershootAbsoluteTokens: number;
-	escalateSevereOvershoot: boolean;
 	bashSpillThresholdChars: number;
 	bashHeadLines: number;
 	bashTailLines: number;
@@ -25,13 +18,6 @@ export interface GuardConfig {
 
 export const DEFAULT_GUARD_CONFIG: GuardConfig = {
 	enabled: true,
-	maxCodemodeTokens: 2000,
-	codemodeLeafMaxChars: 240,
-	codemodeArrayMaxItems: 8,
-	codemodeTargetMaxChars: 5200,
-	severeOvershootMultiplier: 2,
-	severeOvershootAbsoluteTokens: 4000,
-	escalateSevereOvershoot: false,
 	bashSpillThresholdChars: 8000,
 	bashHeadLines: 35,
 	bashTailLines: 35,

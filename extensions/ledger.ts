@@ -24,12 +24,6 @@ export interface UnresolvedErrorRecord {
 	seq: number;
 }
 
-export interface ReadRange {
-	path: string;
-	offset?: number;
-	limit?: number;
-}
-
 export interface TruncationRecord {
 	id: string;
 	origTokens: number;
@@ -37,57 +31,6 @@ export interface TruncationRecord {
 	fullOutputPath: string | null;
 	readBack: boolean;
 	heaviestKeys: string[];
-	inputPaths?: string[];
-	inputReadRanges?: ReadRange[];
-	seq?: number;
-	rereadReported?: boolean;
-	spillReadReported?: boolean;
-}
-
-export interface CompactionFollowUp {
-	kind: "reread" | "spill_read";
-	truncationId: string;
-	origTokens: number;
-	matchedPath: string;
-}
-
-export function extractReadRangesFromCodemode(code: string | undefined): ReadRange[] {
-	if (!code) return [];
-	const ranges: ReadRange[] = [];
-	for (const m of code.matchAll(/tools\.read\(\s*\{([^}]*)\}/g)) {
-		const body = m[1] ?? "";
-		const pathM = body.match(/path:\s*["'`]([^"'`]+)["'`]/);
-		if (!pathM?.[1]) continue;
-		const offsetM = body.match(/offset:\s*(\d+)/);
-		const limitM = body.match(/limit:\s*(\d+)/);
-		ranges.push({
-			path: pathM[1],
-			...(offsetM ? { offset: Number(offsetM[1]) } : {}),
-			...(limitM ? { limit: Number(limitM[1]) } : {}),
-		});
-	}
-	return ranges.slice(0, 16);
-}
-
-function readRangesOverlap(prev: ReadRange, next: ReadRange): boolean {
-	// If either side has no explicit offset+limit, conservatively treat as overlapping
-	if (typeof prev.offset !== "number" || typeof prev.limit !== "number") return true;
-	if (typeof next.offset !== "number" || typeof next.limit !== "number") return true;
-	const prevEnd = prev.offset + prev.limit - 1;
-	const nextEnd = next.offset + next.limit - 1;
-	return prev.offset <= nextEnd && next.offset <= prevEnd;
-}
-
-export function extractInputPathsFromCodemode(code: string | undefined): string[] {
-	if (!code) return [];
-	const paths = new Set<string>();
-	for (const m of code.matchAll(/tools\.read\(\s*\{[^}]*path:\s*["'`]([^"'`]+)["'`]/g)) {
-		if (m[1]) paths.add(m[1]);
-	}
-	for (const m of code.matchAll(/["']([\w./-]+\.(?:ts|tsx|js|mjs|cjs|md|sql|json|yml|yaml))["']/g)) {
-		if (m[1] && !m[1].startsWith("http")) paths.add(m[1]);
-	}
-	return [...paths].slice(0, 16);
 }
 
 export interface RunEvidenceSnapshot {
@@ -303,107 +246,25 @@ export class RunEvidenceLedger {
 	}
 
 	recordTruncation(record: Omit<TruncationRecord, "readBack">): void {
-		this.truncations.push({
-			...record,
-			readBack: false,
-			seq: this.seq,
-			rereadReported: false,
-			spillReadReported: false,
-		});
+		this.truncations.push({ ...record, readBack: false });
 	}
 
-	/**
-	 * Detect whether a follow-up tool call right after a codemode compaction
-	 * either opened the spilled temp file (`spill_read`) or had to re-read one
-	 * of the exact same input file paths that was just compacted (`reread`).
-	 */
-	detectCompactionFollowUp(
-		toolName: string,
-		input: Record<string, unknown>,
-		cwd = process.cwd(),
-	): CompactionFollowUp | null {
-		if (this.truncations.length === 0) return null;
-		const candidateReads: ReadRange[] = [];
-		const candidatePaths: string[] = [];
-		let rawBlob = "";
-
-		if (toolName === "read" && typeof input.path === "string") {
-			const offset = typeof input.offset === "number" ? input.offset : undefined;
-			const limit = typeof input.limit === "number" ? input.limit : undefined;
-			const norm = this.normalizePath(input.path, cwd);
-			candidateReads.push({ path: input.path, offset, limit }, { path: norm, offset, limit });
-			candidatePaths.push(input.path, norm);
-			rawBlob = input.path;
-		} else if (toolName === "codemode" && typeof input.code === "string") {
-			rawBlob = input.code;
-			for (const rr of extractReadRangesFromCodemode(input.code)) {
-				const norm = this.normalizePath(rr.path, cwd);
-				candidateReads.push(rr, { ...rr, path: norm });
-			}
-			for (const p of extractInputPathsFromCodemode(input.code)) {
-				candidatePaths.push(p, this.normalizePath(p, cwd));
-			}
-		} else if (toolName === "bash" && typeof input.command === "string") {
-			rawBlob = input.command;
-		} else {
-			return null;
-		}
-
-		// Inspect recent compactions within the last 4 tool operations
-		for (let i = this.truncations.length - 1; i >= 0; i--) {
-			const rec = this.truncations[i];
-			if (typeof rec.seq === "number" && this.seq - rec.seq > 4) break;
-
+	markTruncationReadBack(toolName: string, input: Record<string, unknown>): void {
+		if (this.truncations.length === 0) return;
+		const rawBlob =
+			toolName === "read" && typeof input.path === "string"
+				? input.path
+				: toolName === "codemode" && typeof input.code === "string"
+					? input.code
+					: toolName === "bash" && typeof input.command === "string"
+						? input.command
+						: "";
+		if (!rawBlob) return;
+		for (const rec of this.truncations) {
 			if (rec.fullOutputPath && rawBlob.includes(rec.fullOutputPath)) {
 				rec.readBack = true;
-				if (!rec.spillReadReported) {
-					rec.spillReadReported = true;
-					return {
-						kind: "spill_read",
-						truncationId: rec.id,
-						origTokens: rec.origTokens,
-						matchedPath: rec.fullOutputPath,
-					};
-				}
-			}
-
-			if (!rec.rereadReported && rec.inputPaths && rec.inputPaths.length > 0 && candidatePaths.length > 0) {
-				const recNorms = new Set(rec.inputPaths.flatMap((p) => [p, this.normalizePath(p, cwd)]));
-				const prevRangesByPath = new Map<string, ReadRange[]>();
-				for (const rr of rec.inputReadRanges ?? []) {
-					for (const key of [rr.path, this.normalizePath(rr.path, cwd)]) {
-						const arr = prevRangesByPath.get(key) ?? [];
-						arr.push(rr);
-						prevRangesByPath.set(key, arr);
-					}
-				}
-				const nextRangesByPath = new Map<string, ReadRange[]>();
-				for (const rr of candidateReads) {
-					const arr = nextRangesByPath.get(rr.path) ?? [];
-					arr.push(rr);
-					nextRangesByPath.set(rr.path, arr);
-				}
-
-				for (const p of candidatePaths) {
-					if (!recNorms.has(p)) continue;
-					// Ignore normal sequential paging (e.g. offset 1..120 -> offset 121..240)
-					const prevRanges = prevRangesByPath.get(p);
-					const nextRanges = nextRangesByPath.get(p);
-					if (prevRanges && prevRanges.length > 0 && nextRanges && nextRanges.length > 0) {
-						const anyOverlap = nextRanges.some((nr) => prevRanges.some((pr) => readRangesOverlap(pr, nr)));
-						if (!anyOverlap) continue;
-					}
-					rec.rereadReported = true;
-					return {
-						kind: "reread",
-						truncationId: rec.id,
-						origTokens: rec.origTokens,
-						matchedPath: p,
-					};
-				}
 			}
 		}
-		return null;
 	}
 
 	private recordFileModified(rawPath: string, cwd: string): void {

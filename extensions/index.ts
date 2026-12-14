@@ -6,15 +6,14 @@
  *
  * Hooks:
  * - `input`               : resets per-turn Evidence Ledger and bounded settle retry counter
- * - `tool_call`           : blocks >2000 codemode cap inflation, caps blocking gh watch timeouts, guards minified rg, runs workspace plugin rules
- * - `tool_result`         : JSON-aware codemode structural compactor, >8KB bash spiller, edit recovery hints, updates Evidence Ledger
+ * - `tool_call`           : main-merge confirmation gate, caps blocking gh watch timeouts, guards minified rg, runs workspace plugin rules
+ * - `tool_result`         : read-only codemode truncation/error observer, top-level >8KB bash spiller, edit recovery hints, updates Evidence Ledger
  * - `agent_end`           : captures final assistant reply text for settle verification
  * - `agent_before_settle` : deterministic Tier A Evidence-vs-Claim challenger + workspace plugin rules (strict maxRetries = 1, abort-safe)
  *
  * Commands:
  *   /guard [status]
  *   /guard on|off
- *   /guard strict on|off
  *   /guard challenge on|off
  *   /guard reload
  */
@@ -22,11 +21,11 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { spillLargeBashOutput } from "./bash-spiller.ts";
 import { evaluateTierAChallenger, formatChallengePrompt, type ChallengeFinding } from "./challenger.ts";
-import { classifyCodemodeError, compactCodemodeResult, rebuildCompactedContentBlocks } from "./codemode-compactor.ts";
+import { classifyCodemodeError, parseCodemodeTruncation } from "./codemode-observer.ts";
 import { loadGuardConfig, type GuardConfig } from "./config.ts";
 import { buildEditRecoveryHint, type EditRecoveryInput } from "./edit-recovery.ts";
 import { appendGuardEvent, readRecentGuardEvents, summarizeGuardEvents } from "./events.ts";
-import { extractInputPathsFromCodemode, extractReadRangesFromCodemode, RunEvidenceLedger } from "./ledger.ts";
+import { RunEvidenceLedger } from "./ledger.ts";
 import { loadWorkspacePlugin, type GuardWorkspacePlugin } from "./plugin-loader.ts";
 import { evaluateToolCallGuard } from "./tool-guards.ts";
 
@@ -163,24 +162,7 @@ export default function piGuard(pi: ExtensionAPI) {
 		if (!config.enabled) return;
 		const input = (event.input ?? {}) as Record<string, unknown>;
 		if (!isNestedToolCall(event)) {
-			const followUp = ledger.detectCompactionFollowUp(event.toolName, input, ctx.cwd);
-			if (followUp && config.logEvents) {
-				appendGuardEvent(
-					{
-						sessionId: getSessionId(ctx),
-						hook: "tool_call",
-						rule: "codemode_compaction_followup",
-						toolName: event.toolName,
-						outcome: followUp.kind === "spill_read" ? "compaction_spill_read" : "compaction_reread",
-						detail: `${followUp.kind}: ${followUp.matchedPath}`,
-						metrics: {
-							origTok: followUp.origTokens,
-							truncationId: followUp.truncationId,
-						},
-					},
-					ctx.cwd,
-				);
-			}
+			ledger.markTruncationReadBack(event.toolName, input);
 		}
 		ledger.recordToolCall(event.toolName, input, ctx.cwd);
 
@@ -282,9 +264,8 @@ export default function piGuard(pi: ExtensionAPI) {
 		ledger.recordToolResult(event.toolName, input, text, Boolean(event.isError), ctx.cwd);
 		if (!text) return;
 
-		// 1. JSON-aware codemode structural compactor (water-filling proportional budgeting)
+		// 1. Read-only passive codemode observer (never rewrites Pi's native codemode output)
 		if (event.toolName === "codemode") {
-			// Record lightweight error telemetry so pi-doctor S7 detects middleware corruption or error spikes
 			if (
 				config.logEvents &&
 				(event.isError || text.startsWith("Script failed") || text.includes("Script error:"))
@@ -307,59 +288,22 @@ export default function piGuard(pi: ExtensionAPI) {
 				);
 			}
 
-			const codeStr = typeof input.code === "string" ? input.code : undefined;
 			const detailsObj = event.details && typeof event.details === "object"
 				? (event.details as Record<string, unknown>)
 				: null;
 			const explicitFullOutputPath =
 				detailsObj && typeof detailsObj.fullOutputPath === "string" ? detailsObj.fullOutputPath : undefined;
-
-			const compacted = compactCodemodeResult(text, config, {
-				code: codeStr,
-				explicitFullOutputPath,
-			});
-			if (compacted) {
+			const trunc = parseCodemodeTruncation(text, explicitFullOutputPath);
+			if (trunc) {
 				ledger.recordTruncation({
 					id: event.toolCallId,
-					origTokens: compacted.originalTokens,
-					severe: compacted.severe,
-					fullOutputPath: compacted.fullOutputPath,
-					heaviestKeys: compacted.heaviestKeys.map((k) => k.key),
-					inputPaths: extractInputPathsFromCodemode(codeStr),
-					inputReadRanges: extractReadRangesFromCodemode(codeStr),
+					origTokens: trunc.originalTokens,
+					severe: trunc.originalTokens > 10000,
+					fullOutputPath: trunc.fullOutputPath,
+					heaviestKeys: [],
 				});
-				sessionInterventions++;
-				sessionSavedBytes += compacted.savedBytes;
-				if (config.logEvents) {
-					appendGuardEvent(
-						{
-							sessionId: getSessionId(ctx),
-							hook: "tool_result",
-							rule: compacted.severe ? "codemode_severe_compaction" : "codemode_json_compaction",
-							toolName: "codemode",
-							savedBytes: compacted.savedBytes,
-							outcome: "compacted",
-							detail: `origTok=${compacted.originalTokens} compTok=${compacted.compactedTokens} budgetUtil=${compacted.budgetUtilPct}% intact=${compacted.keysIntact}/${compacted.keysTotal} severe=${compacted.severe}`,
-							metrics: {
-								origTok: compacted.originalTokens,
-								compTok: compacted.compactedTokens,
-								targetTok: compacted.targetTokens,
-								budgetUtilPct: compacted.budgetUtilPct,
-								keysTotal: compacted.keysTotal,
-								keysIntact: compacted.keysIntact,
-								keysTrimmed: compacted.keysTrimmed,
-								severe: compacted.severe,
-							},
-						},
-						ctx.cwd,
-					);
-				}
-				updateStatus(ctx);
-				return {
-					content: rebuildCompactedContentBlocks(event.content, compacted.text) as any,
-					...(typeof compacted.isError === "boolean" ? { isError: compacted.isError } : {}),
-				};
 			}
+			return;
 		}
 
 		// 2. Large >8KB bash output spiller (top-level model calls ONLY — NEVER spill nested
@@ -516,7 +460,7 @@ export default function piGuard(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("guard", {
-		description: "Inspect or toggle pi-guard runtime middleware (/guard [status|on|off|strict on|off|challenge on|off|reload])",
+		description: "Inspect or toggle pi-guard runtime middleware (/guard [status|on|off|challenge on|off|reload])",
 		handler: async (args, ctx) => {
 			const parts = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
 			const sub = parts[0] ?? "status";
@@ -531,15 +475,6 @@ export default function piGuard(pi: ExtensionAPI) {
 				config.enabled = false;
 				updateStatus(ctx);
 				ctx.ui.notify("pi-guard paused for this session", "info");
-				return;
-			}
-			if (sub === "strict") {
-				config.escalateSevereOvershoot = parts[1] !== "off";
-				updateStatus(ctx);
-				ctx.ui.notify(
-					`pi-guard severe codemode overshoot escalation: ${config.escalateSevereOvershoot ? "ON (isError)" : "OFF (warn)"}`,
-					"info",
-				);
 				return;
 			}
 			if (sub === "challenge") {
