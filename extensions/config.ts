@@ -10,7 +10,6 @@ export interface GuardConfig {
 	watchTimeoutCapSeconds: number;
 	enableEditRecoveryHints: boolean;
 	enableRgColumnGuard: boolean;
-	requireConfirmOnMainMerge: boolean;
 	enableBeforeSettleChallenger: boolean;
 	maxSettleRetries: number;
 	logEvents: boolean;
@@ -24,7 +23,6 @@ export const DEFAULT_GUARD_CONFIG: GuardConfig = {
 	watchTimeoutCapSeconds: 180,
 	enableEditRecoveryHints: true,
 	enableRgColumnGuard: true,
-	requireConfirmOnMainMerge: true,
 	enableBeforeSettleChallenger: true,
 	maxSettleRetries: 1,
 	logEvents: true,

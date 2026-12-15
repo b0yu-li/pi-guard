@@ -5,10 +5,8 @@ import type { ChallengeFinding } from "./challenger.ts";
 import type { RunEvidenceSnapshot } from "./ledger.ts";
 
 export interface WorkspaceToolCallDecision {
-	action: "block" | "patch" | "confirm";
+	action: "block" | "patch";
 	rule: string;
-	title?: string;
-	message?: string;
 	reason?: string;
 	detail?: string;
 }

@@ -6,7 +6,7 @@
  *
  * Hooks:
  * - `input`               : resets per-turn Evidence Ledger and bounded settle retry counter
- * - `tool_call`           : main-merge confirmation gate, caps blocking gh watch timeouts, guards minified rg, runs workspace plugin rules
+ * - `tool_call`           : caps blocking gh watch timeouts, guards minified rg, runs workspace plugin rules (100% non-interactive)
  * - `tool_result`         : read-only codemode truncation/error observer, top-level >8KB bash spiller, edit recovery hints, updates Evidence Ledger
  * - `agent_end`           : captures final assistant reply text for settle verification
  * - `agent_before_settle` : deterministic Tier A Evidence-vs-Claim challenger + workspace plugin rules (strict maxRetries = 1, abort-safe)
@@ -81,10 +81,9 @@ export default function piGuard(pi: ExtensionAPI) {
 		}
 		const savedStr = sessionSavedBytes > 0 ? ` -${formatKb(sessionSavedBytes)}` : "";
 		const pluginTag = workspacePlugin ? "+ws" : "";
-		const strictTag = config.escalateSevereOvershoot ? " strict" : "";
 		ctx.ui.setStatus(
 			STATUS_KEY,
-			ctx.ui.theme.fg("dim", `guard:${sessionInterventions}${savedStr}${pluginTag}${strictTag}`),
+			ctx.ui.theme.fg("dim", `guard:${sessionInterventions}${savedStr}${pluginTag}`),
 		);
 	};
 
@@ -107,58 +106,7 @@ export default function piGuard(pi: ExtensionAPI) {
 		lastAssistantReply = "";
 	});
 
-	async function resolveConfirmDecision(
-		decision: { rule?: string; title?: string; message?: string; reason?: string },
-		toolName: string,
-		ctx: ExtensionContext,
-	): Promise<{ block: true; reason: string } | null> {
-		const rule = decision.rule ?? "confirm_gate";
-		const blockReason = decision.reason ?? "Blocked by pi-guard confirmation gate.";
-		const canConfirm = Boolean(ctx.hasUI && typeof ctx.ui?.confirm === "function");
-		if (canConfirm) {
-			const approved = await ctx.ui.confirm(
-				decision.title ?? "Confirm guarded action?",
-				decision.message ?? blockReason,
-			);
-			if (approved) {
-				sessionInterventions++;
-				if (config.logEvents) {
-					appendGuardEvent(
-						{
-							sessionId: getSessionId(ctx),
-							hook: "tool_call",
-							rule,
-							toolName,
-							outcome: "confirmed",
-							detail: decision.title ?? "User approved guarded action",
-						},
-						ctx.cwd,
-					);
-				}
-				updateStatus(ctx);
-				return null;
-			}
-		}
-
-		sessionInterventions++;
-		if (config.logEvents) {
-			appendGuardEvent(
-				{
-					sessionId: getSessionId(ctx),
-					hook: "tool_call",
-					rule,
-					toolName,
-					outcome: "blocked",
-					detail: canConfirm ? "User declined confirmation" : "No interactive UI available (fail-closed)",
-				},
-				ctx.cwd,
-			);
-		}
-		updateStatus(ctx);
-		return { block: true, reason: blockReason };
-	}
-
-	pi.on("tool_call", async (event, ctx) => {
+	pi.on("tool_call", (event, ctx) => {
 		if (!config.enabled) return;
 		const input = (event.input ?? {}) as Record<string, unknown>;
 		if (!isNestedToolCall(event)) {
@@ -186,25 +134,26 @@ export default function piGuard(pi: ExtensionAPI) {
 			return { block: true, reason: decision.reason };
 		}
 
-		if (decision.action === "confirm") {
-			const blocked = await resolveConfirmDecision(decision, event.toolName, ctx);
-			if (blocked) return blocked;
-		}
-
 		if (decision.action === "patch") {
-			sessionInterventions++;
-			if (config.logEvents) {
-				appendGuardEvent(
-					{
-						sessionId: getSessionId(ctx),
-						hook: "tool_call",
-						rule: decision.rule ?? "patched",
-						toolName: event.toolName,
-						outcome: "patched",
-						detail: decision.detail,
-					},
-					ctx.cwd,
-				);
+			const appliedPatches =
+				decision.patches && decision.patches.length > 0
+					? decision.patches
+					: [{ rule: decision.rule ?? "patched", detail: decision.detail ?? "" }];
+			for (const p of appliedPatches) {
+				sessionInterventions++;
+				if (config.logEvents) {
+					appendGuardEvent(
+						{
+							sessionId: getSessionId(ctx),
+							hook: "tool_call",
+							rule: p.rule,
+							toolName: event.toolName,
+							outcome: "patched",
+							detail: p.detail,
+						},
+						ctx.cwd,
+					);
+				}
 			}
 			updateStatus(ctx);
 		}
@@ -229,10 +178,6 @@ export default function piGuard(pi: ExtensionAPI) {
 					}
 					updateStatus(ctx);
 					return { block: true, reason: wsDecision.reason };
-				}
-				if (wsDecision?.action === "confirm") {
-					const blocked = await resolveConfirmDecision(wsDecision, event.toolName, ctx);
-					if (blocked) return blocked;
 				}
 				if (wsDecision?.action === "patch") {
 					sessionInterventions++;

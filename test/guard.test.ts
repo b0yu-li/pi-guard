@@ -66,7 +66,7 @@ describe("pi-guard: passive codemode observer & nested bash protection", () => {
 					toolName: "bash",
 					toolCallId: "cm_1/1",
 					parentToolCallId: "cm_1",
-					input: { command: "dbq --json 'SELECT *'" },
+					input: { command: "psql -c 'SELECT * FROM orders'" },
 					content: [{ type: "text", text: bigBashJson }],
 					structuredContent: { output: bigBashJson, exit_code: 0 },
 					isError: false,
@@ -207,76 +207,26 @@ describe("pi-guard: tool_call pre-execution guards & telemetry ledger", () => {
 		assert.ok(String(input.command).includes("--max-columns 200 --max-columns-preview"));
 	});
 
-	it("requires interactive confirmation on gh pr merge and direct pushes to main/master without false positives on feature branches", () => {
-		const prMerge = evaluateToolCallGuard("bash", { command: "gh pr merge 42 --squash --delete-branch" }, DEFAULT_GUARD_CONFIG);
-		assert.equal(prMerge.action, "confirm");
-		assert.equal(prMerge.rule, "main_merge_confirm_gate");
-		assert.ok(prMerge.title?.includes("PR Merge"));
-
-		const mainPush = evaluateToolCallGuard("bash", { command: "git push origin main" }, DEFAULT_GUARD_CONFIG);
-		assert.equal(mainPush.action, "confirm");
-		assert.equal(mainPush.rule, "main_merge_confirm_gate");
-
-		const refspecPush = evaluateToolCallGuard("bash", { command: "git -C repo push origin HEAD:main" }, DEFAULT_GUARD_CONFIG);
-		assert.equal(refspecPush.action, "confirm");
-		assert.equal(refspecPush.rule, "main_merge_confirm_gate");
-
-		const featurePush = evaluateToolCallGuard("bash", { command: "git push -u origin feat-ux-polish" }, DEFAULT_GUARD_CONFIG);
-		assert.equal(featurePush.action, "allow");
-
-		const dryRunPush = evaluateToolCallGuard("bash", { command: "git push --dry-run origin main" }, DEFAULT_GUARD_CONFIG);
-		assert.equal(dryRunPush.action, "allow");
-
-		const optOut = evaluateToolCallGuard(
-			"bash",
-			{ command: "gh pr merge 42 --squash" },
-			{ ...DEFAULT_GUARD_CONFIG, requireConfirmOnMainMerge: false },
-		);
-		assert.equal(optOut.action, "allow");
-
-		// Multi-line feature branch push + gh pr create --base main + heredoc MUST NOT false-positive
-		const multiLinePrCreate = [
-			"set -euo pipefail",
-			"cd repo/.worktrees/feat-loading",
-			"git add src/app.ts",
-			'git commit -m "feat: add loading pill"',
-			"git push -u origin feat/loading-indicator",
-			'DIFF="$(git diff --name-only origin/main...HEAD || true)"',
-			"gh -R acme/webapp pr create \\",
-			"  --head feat/loading-indicator \\",
-			"  --base main \\",
-			'  --title "feat: loading indicator" \\',
-			'  --body "$(cat <<\'EOF\'',
-			"## Summary",
-			"Prepares branch before running gh pr merge or updating main.",
-			"EOF",
-			')"',
-		].join("\n");
-		assert.equal(evaluateToolCallGuard("bash", { command: multiLinePrCreate }, DEFAULT_GUARD_CONFIG).action, "allow");
-
-		// gh -R owner/repo pr merge MUST still require confirmation (no flag bypass)
-		const repoFlagMerge = evaluateToolCallGuard(
-			"bash",
-			{ command: "gh -R acme/webapp pr merge 42 --squash --delete-branch" },
-			DEFAULT_GUARD_CONFIG,
-		);
-		assert.equal(repoFlagMerge.action, "confirm");
-		assert.equal(repoFlagMerge.rule, "main_merge_confirm_gate");
-
-		// Unrelated -n flag on earlier line MUST NOT bypass git push origin main on a later line
-		const crossLineFlagBypass = evaluateToolCallGuard(
-			"bash",
-			{ command: "grep -n foo src/app.ts\ngit push origin main" },
-			DEFAULT_GUARD_CONFIG,
-		);
-		assert.equal(crossLineFlagBypass.action, "confirm");
-		assert.equal(crossLineFlagBypass.rule, "main_merge_confirm_gate");
-
-		// Feature branch named main-fix MUST NOT false-positive as main
+	it("stays 100% non-interactive (no modal confirm popups on gh pr merge or git push main) while applying multiple patches together", () => {
 		assert.equal(
-			evaluateToolCallGuard("bash", { command: "git push -u origin main-fix" }, DEFAULT_GUARD_CONFIG).action,
+			evaluateToolCallGuard("bash", { command: "gh pr merge 42 --squash --delete-branch" }, DEFAULT_GUARD_CONFIG).action,
 			"allow",
 		);
+		assert.equal(
+			evaluateToolCallGuard("bash", { command: "git push origin main" }, DEFAULT_GUARD_CONFIG).action,
+			"allow",
+		);
+
+		// Both watch_timeout_cap and rg_minified_column_guard apply cleanly when chained
+		const combined: Record<string, unknown> = {
+			command: "rg 'foo' dist/bundle/ && gh pr checks 42 --watch",
+			timeout: 500,
+		};
+		const dec = evaluateToolCallGuard("bash", combined, DEFAULT_GUARD_CONFIG);
+		assert.equal(dec.action, "patch");
+		assert.equal(combined.timeout, 180);
+		assert.ok(String(combined.command).includes("--max-columns 200 --max-columns-preview"));
+		assert.equal(dec.patches?.length, 2);
 	});
 
 	it("appends and summarizes .pi/pi-guard/events.jsonl including metrics and loads defaults safely", () => {

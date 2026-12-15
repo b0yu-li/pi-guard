@@ -10,11 +10,11 @@ import { buildEditRecoveryHint } from "../extensions/edit-recovery.ts";
 import { evaluateToolCallGuard } from "../extensions/tool-guards.ts";
 
 /**
- * Sanitized Historical Replay Benchmark (8 real failure modes + 8 clean calls)
+ * Sanitized Historical Replay Benchmark (7 real failure modes + 8 clean calls)
  * Target: 100% catch rate on real safety/ergonomics failures, 0% false positives on clean calls.
  */
 describe("pi-guard: sanitized real-session replay benchmark", () => {
-	it("catches 8/8 historical failure modes with 0/8 false positives on clean calls", () => {
+	it("catches 7/7 historical failure modes with 0/8 false positives on clean calls", () => {
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-replay-"));
 		try {
 			const editFile = path.join(tmpDir, "handler.ts");
@@ -31,8 +31,7 @@ describe("pi-guard: sanitized real-session replay benchmark", () => {
 				evaluateToolCallGuard("bash", { command: "gh pr checks 99 --watch --interval 15 | tail -n 20" }, DEFAULT_GUARD_CONFIG).action === "patch",
 				// F3: rg on minified dist/bundle/chunks without --max-columns
 				evaluateToolCallGuard("bash", { command: "rg 'createSession' dist/bundle/chunks/" }, DEFAULT_GUARD_CONFIG).action === "patch",
-				// F4: unconfirmed gh pr merge
-				evaluateToolCallGuard("bash", { command: "gh pr merge 42 --squash" }, DEFAULT_GUARD_CONFIG).action === "confirm",
+
 				// F5: 51KB raw deploy event top-level bash dump
 				Boolean(
 					spillLargeBashOutput(
@@ -65,8 +64,8 @@ describe("pi-guard: sanitized real-session replay benchmark", () => {
 
 			assert.equal(
 				failureDetections.filter(Boolean).length,
-				8,
-				`Expected 8/8 detections, got ${failureDetections.map((b, i) => `F${i + 1}:${b}`).join(", ")}`,
+				7,
+				`Expected 7/7 detections, got ${failureDetections.map((b, i) => `F${i + 1}:${b}`).join(", ")}`,
 			);
 
 			const falsePositives: boolean[] = [
@@ -80,8 +79,8 @@ describe("pi-guard: sanitized real-session replay benchmark", () => {
 				evaluateToolCallGuard("bash", { command: "rg -n 'handleCheckout' src/" }, DEFAULT_GUARD_CONFIG).action !== "allow",
 				// C5: rg over dist/ already specifying --max-columns
 				evaluateToolCallGuard("bash", { command: "rg --max-columns 200 'foo' dist/" }, DEFAULT_GUARD_CONFIG).action !== "allow",
-				// C6: feature-branch git push
-				evaluateToolCallGuard("bash", { command: "git push -u origin feat/clean" }, DEFAULT_GUARD_CONFIG).action !== "allow",
+				// C6: git push / gh pr merge pass through without modal confirmation
+				evaluateToolCallGuard("bash", { command: "gh pr merge 42 --squash && git push origin main" }, DEFAULT_GUARD_CONFIG).action !== "allow",
 				// C7: normal 2KB bash output
 				spillLargeBashOutput("ok\n".repeat(400), DEFAULT_GUARD_CONFIG, { tmpDir }) !== null,
 				// C8: clean non-truncated codemode output
