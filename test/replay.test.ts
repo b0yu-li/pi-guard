@@ -32,7 +32,7 @@ describe("pi-guard: sanitized real-session replay benchmark", () => {
 				// F3: rg on minified dist/bundle/chunks without --max-columns
 				evaluateToolCallGuard("bash", { command: "rg 'createSession' dist/bundle/chunks/" }, DEFAULT_GUARD_CONFIG).action === "patch",
 				// F4: unconfirmed gh pr merge
-				evaluateToolCallGuard("bash", { command: "gh pr merge 1839 --squash" }, DEFAULT_GUARD_CONFIG).action === "confirm",
+				evaluateToolCallGuard("bash", { command: "gh pr merge 42 --squash" }, DEFAULT_GUARD_CONFIG).action === "confirm",
 				// F5: 51KB raw deploy event top-level bash dump
 				Boolean(
 					spillLargeBashOutput(

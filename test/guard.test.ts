@@ -208,7 +208,7 @@ describe("pi-guard: tool_call pre-execution guards & telemetry ledger", () => {
 	});
 
 	it("requires interactive confirmation on gh pr merge and direct pushes to main/master without false positives on feature branches", () => {
-		const prMerge = evaluateToolCallGuard("bash", { command: "gh pr merge 1839 --squash --delete-branch" }, DEFAULT_GUARD_CONFIG);
+		const prMerge = evaluateToolCallGuard("bash", { command: "gh pr merge 42 --squash --delete-branch" }, DEFAULT_GUARD_CONFIG);
 		assert.equal(prMerge.action, "confirm");
 		assert.equal(prMerge.rule, "main_merge_confirm_gate");
 		assert.ok(prMerge.title?.includes("PR Merge"));
@@ -229,10 +229,54 @@ describe("pi-guard: tool_call pre-execution guards & telemetry ledger", () => {
 
 		const optOut = evaluateToolCallGuard(
 			"bash",
-			{ command: "gh pr merge 1839 --squash" },
+			{ command: "gh pr merge 42 --squash" },
 			{ ...DEFAULT_GUARD_CONFIG, requireConfirmOnMainMerge: false },
 		);
 		assert.equal(optOut.action, "allow");
+
+		// Multi-line feature branch push + gh pr create --base main + heredoc MUST NOT false-positive
+		const multiLinePrCreate = [
+			"set -euo pipefail",
+			"cd repo/.worktrees/feat-loading",
+			"git add src/app.ts",
+			'git commit -m "feat: add loading pill"',
+			"git push -u origin feat/loading-indicator",
+			'DIFF="$(git diff --name-only origin/main...HEAD || true)"',
+			"gh -R acme/webapp pr create \\",
+			"  --head feat/loading-indicator \\",
+			"  --base main \\",
+			'  --title "feat: loading indicator" \\',
+			'  --body "$(cat <<\'EOF\'',
+			"## Summary",
+			"Prepares branch before running gh pr merge or updating main.",
+			"EOF",
+			')"',
+		].join("\n");
+		assert.equal(evaluateToolCallGuard("bash", { command: multiLinePrCreate }, DEFAULT_GUARD_CONFIG).action, "allow");
+
+		// gh -R owner/repo pr merge MUST still require confirmation (no flag bypass)
+		const repoFlagMerge = evaluateToolCallGuard(
+			"bash",
+			{ command: "gh -R acme/webapp pr merge 42 --squash --delete-branch" },
+			DEFAULT_GUARD_CONFIG,
+		);
+		assert.equal(repoFlagMerge.action, "confirm");
+		assert.equal(repoFlagMerge.rule, "main_merge_confirm_gate");
+
+		// Unrelated -n flag on earlier line MUST NOT bypass git push origin main on a later line
+		const crossLineFlagBypass = evaluateToolCallGuard(
+			"bash",
+			{ command: "grep -n foo src/app.ts\ngit push origin main" },
+			DEFAULT_GUARD_CONFIG,
+		);
+		assert.equal(crossLineFlagBypass.action, "confirm");
+		assert.equal(crossLineFlagBypass.rule, "main_merge_confirm_gate");
+
+		// Feature branch named main-fix MUST NOT false-positive as main
+		assert.equal(
+			evaluateToolCallGuard("bash", { command: "git push -u origin main-fix" }, DEFAULT_GUARD_CONFIG).action,
+			"allow",
+		);
 	});
 
 	it("appends and summarizes .pi/pi-guard/events.jsonl including metrics and loads defaults safely", () => {
