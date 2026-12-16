@@ -100,6 +100,60 @@ describe("pi-guard: passive codemode observer & nested bash protection", () => {
 				true,
 			);
 			assert.equal(classifyCodemodeError("Script error:\nReferenceError: foo is not defined").spillCorruption, false);
+
+			// 5. Passive codemode observer MUST NOT false-positive on succeeding calls whose
+			// returned payload quotes "Script error:" (e.g. reading guard.test.ts or session logs)
+			onToolResult(
+				{
+					toolName: "codemode",
+					toolCallId: "cm_ok_reading_test_fixture",
+					content: [
+						{
+							type: "text",
+							text: 'Script completed\nWall time 0.1 seconds\nOutput:\n\n{"fixture":"Script error:\\nSyntaxError: Unexpected token \'\\\\u26a0\' in JSON"}',
+						},
+					],
+					isError: false,
+				},
+				mockCtx,
+			);
+			const eventsFile = path.join(tmpCwd, ".pi", "pi-guard", "events.jsonl");
+			const cmErrsAfterOk = fs.existsSync(eventsFile)
+				? fs
+						.readFileSync(eventsFile, "utf8")
+						.trim()
+						.split("\n")
+						.filter(Boolean)
+						.map((l) => JSON.parse(l))
+						.filter((e) => e.rule === "codemode_runtime_error")
+				: [];
+			assert.equal(cmErrsAfterOk.length, 0, "succeeding codemode call must not emit codemode_runtime_error");
+
+			// 6. Genuine failed codemode call (Script failed / isError: true) DOES emit codemode_runtime_error
+			onToolResult(
+				{
+					toolName: "codemode",
+					toolCallId: "cm_real_fail",
+					content: [
+						{
+							type: "text",
+							text: "Script failed\nWall time 0.1 seconds\nOutput:\n\nScript error:\nSyntaxError: Unexpected token 'a' in JSON",
+						},
+					],
+					isError: true,
+				},
+				mockCtx,
+			);
+			const cmErrsAfterFail = fs
+				.readFileSync(eventsFile, "utf8")
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((l) => JSON.parse(l))
+				.filter((e) => e.rule === "codemode_runtime_error");
+			assert.equal(cmErrsAfterFail.length, 1);
+			assert.equal(cmErrsAfterFail[0].metrics.kind, "json_parse_error");
+			assert.equal(cmErrsAfterFail[0].metrics.spillCorruption, false);
 		} finally {
 			fs.rmSync(tmpCwd, { recursive: true, force: true });
 		}

@@ -12,7 +12,8 @@ export function parseCodemodeTruncation(
 	text: string,
 	explicitFullOutputPath?: string | null,
 ): TruncationHeaderInfo | null {
-	const tokMatch = text.match(/Warning:\s*truncated output\s*\(original token count:\s*(\d+)\)/i);
+	const preamble = text.slice(0, 400);
+	const tokMatch = preamble.match(/Warning:\s*truncated output\s*\(original token count:\s*(\d+)\)/i);
 	if (!tokMatch) return null;
 	const originalTokens = Number(tokMatch[1]);
 	let fullOutputPath = explicitFullOutputPath?.trim() || null;

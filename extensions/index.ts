@@ -211,10 +211,7 @@ export default function piGuard(pi: ExtensionAPI) {
 
 		// 1. Read-only passive codemode observer (never rewrites Pi's native codemode output)
 		if (event.toolName === "codemode") {
-			if (
-				config.logEvents &&
-				(event.isError || text.startsWith("Script failed") || text.includes("Script error:"))
-			) {
+			if (config.logEvents && (event.isError || text.startsWith("Script failed"))) {
 				const errInfo = classifyCodemodeError(text);
 				appendGuardEvent(
 					{

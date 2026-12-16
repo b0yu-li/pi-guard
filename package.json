@@ -1,6 +1,6 @@
 {
   "name": "pi-guard",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "description": "Non-interactive runtime safety middleware & epistemic challenger for Pi: large top-level bash output spiller, edit mismatch recovery hints, silent pre-execution tool guards, Tier A settle challenger, and read-only codemode error telemetry.",
   "license": "MIT",
